@@ -1,0 +1,238 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[pagenumbers]{cvpr}
+
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+
+\definecolor{cvprblue}{rgb}{0.21,0.49,0.74}
+\usepackage[pagebackref,breaklinks,colorlinks,allcolors=cvprblue]{hyperref}
+
+\def\paperID{*****}
+\def\confName{CVPR}
+\def\confYear{2026}
+
+\title{When Should Test-Time Adaptation Reset? Entropy-Triggered Resets for TENT}
+
+\author{Alvin Moy\\
+CS 5404 -- Introduction to Computer Vision
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Models trained on clean images get a lot worse when the test images are noisy, blurry or foggy. TENT fixes some of this at test time by updating only the BatchNorm layers to make the model's predictions more confident, without any labels. A known problem is that on long test streams where the conditions keep changing, methods like TENT can slowly drift and get worse, and the RDumb paper showed that just resetting the model on a fixed timer works really well against this. In this project I tried to make the model decide \emph{when} to reset by itself: it keeps a running average of its own prediction entropy and resets when the entropy suddenly jumps, since that usually means the test conditions just changed. I first reproduced TENT on CIFAR-10-C with a WideResNet-28-10 (43.1\% error for the source model, 20.4\% for BN adapt and 20.0\% for TENT). Then I tested plain TENT, a fixed-timer reset and my entropy-triggered reset on a continual stream of all 15 corruptions repeated 3 times. My hypothesis turned out to be wrong for this setting. Plain TENT never drifted and actually got better every round (18.9\% to 17.6\%), so both reset methods hurt, and mine was the worst at 19.7\%. The entropy detector was fairly precise (71\% of resets landed on a real corruption change) but it only caught 34\% of the changes. I explain why this happened and what it means for when resets are actually worth it.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+A model that gets 95\% accuracy on clean CIFAR-10 can drop to under 30\% on the same images with Gaussian noise added. This kind of distribution shift happens all the time in practice, for example a camera that gets dirty, weather that changes, or a different sensor. Usually you can't retrain the model every time because you don't have labels for the new data.
+
+Test-time adaptation (TTA) tries to fix the model while it is being used, using only the unlabeled test batches. TENT~\cite{wang2021tent} is one of the simplest TTA methods. It recomputes the BatchNorm statistics from the test batch and trains only the BatchNorm scale and shift parameters to lower the entropy of the predictions. This is cheap since it only touches a tiny part of the model (about 9,600 out of 36 million parameters for the network I used).
+
+TENT was mostly tested where each kind of corruption is evaluated by itself and the model is reset in between. In a real system nobody tells the model when the conditions change. Continual TTA papers like CoTTA~\cite{wang2022cotta} and RDumb~\cite{press2023rdumb} looked at this and found that methods like TENT can pile up errors over a long stream. RDumb's fix is almost embarrassingly simple: reset the model back to its original weights every fixed number of steps. It works better than a lot of more complicated methods.
+
+A fixed timer doesn't know anything about the data though. It might reset in the middle of a corruption it was doing well on, or wait too long after a big change. So my question was: \emph{can the model decide when to reset by itself, by watching its own uncertainty, and does that beat a fixed timer?} My hypothesis was that resetting only when the entropy suddenly jumps would reset at the right times (right after the conditions change), and so it would beat both plain TENT and the fixed-timer reset on a continual stream.
+
+My contributions are:
+\begin{itemize}
+\item A reproduction of TENT on CIFAR-10-C with the standard WideResNet-28-10, run on a 6 GB GTX 1060.
+\item An entropy-triggered reset rule for TENT that needs no labels and no information about when the domain changes.
+\item A comparison of plain TENT, a fixed-timer (RDumb-style) reset and the entropy-triggered reset on a continual CIFAR-10-C stream, plus an analysis of how well the resets line up with the real corruption changes.
+\item A negative result: in this setting resets hurt, and I explain why.
+\end{itemize}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Corruption robustness.} Hendrycks and Dietterich~\cite{hendrycks2019benchmarking} made CIFAR-10-C, which applies 15 kinds of corruptions (noise, blur, weather and digital) at 5 severity levels to the CIFAR-10 test set. It has become the standard benchmark for testing how models hold up under distribution shift. RobustBench~\cite{croce2021robustbench} provides standard pre-trained models for it, including the WideResNet-28-10~\cite{zagoruyko2016wide} I used.
+
+\paragraph{BN adapt.} Schneider \etal~\cite{schneider2020improving} showed that just replacing the BatchNorm~\cite{ioffe2015batch} statistics from training with statistics computed on the test batch already fixes a lot of the error under corruptions. There is no training involved, so it can't drift, but it also can't improve beyond that.
+
+\paragraph{TENT (base paper).} Wang \etal~\cite{wang2021tent} go one step further. On top of using test batch statistics, they train the BatchNorm scale and shift parameters to minimize the entropy of the model's predictions, one gradient step per test batch. The idea is that lower entropy (more confident predictions) is correlated with lower error. TENT is fully test-time, meaning it doesn't need the training data or any change to how the model was trained. On CIFAR-10-C at severity 5, the official implementation reports 43.5\% error for the source model, 20.4\% for BN adapt and 18.6\% for TENT with the RobustBench WideResNet-28-10.
+
+\paragraph{Continual TTA.} CoTTA~\cite{wang2022cotta} introduced the continual setting, where the model sees the corruptions back to back without being reset. They found that error can build up over time and proposed using a teacher model and randomly restoring some weights back to the source. EATA~\cite{niu2022eata} adds a penalty that keeps important weights close to the source to avoid forgetting.
+
+\paragraph{RDumb.} Press \etal~\cite{press2023rdumb} tested many TTA methods on very long streams and found that a lot of them eventually collapse, meaning their accuracy drops to near chance. Their baseline RDumb just resets the model to the source weights at a fixed interval, and it beat most of the more complicated methods. This is the closest work to mine. The difference is that RDumb resets on a timer, while I try to reset only when the data actually changes.
+
+\section{Method}
+\label{sec:method}
+
+\subsection{TENT}
+
+For a batch of $B$ test images, let $p_{i,c}$ be the softmax probability the model gives image $i$ for class $c$. The entropy of one prediction is
+\begin{equation}
+H_i = -\sum_{c} p_{i,c} \log p_{i,c},
+\end{equation}
+and TENT minimizes the mean entropy over the batch:
+\begin{equation}
+\mathcal{L} = \frac{1}{B}\sum_{i=1}^{B} H_i.
+\end{equation}
+All BatchNorm layers use the statistics of the current test batch instead of the stored training statistics. Only the BatchNorm scale and shift parameters get gradients, and everything else stays frozen. I used Adam with a learning rate of $10^{-3}$ at batch size 200 like the official code, scaled linearly to $5\times10^{-4}$ for batch size 100. The prediction for a batch comes from the same forward pass that is used for the update, so the model is never evaluated on a batch it already trained on.
+
+\subsection{Reset Policies}
+
+A reset loads the original source weights back into the model and clears the Adam optimizer state. I compare three policies:
+\begin{itemize}
+\item \textbf{None:} plain TENT, which never resets.
+\item \textbf{Periodic (RDumb-style):} reset every $T$ batches no matter what the data is doing. I used $T=100$, which is not lined up with the length of each corruption (20 batches) so it doesn't get an unfair advantage.
+\item \textbf{Entropy-triggered (mine):} reset when the model suddenly becomes unsure (\cref{sec:entropy}).
+\end{itemize}
+
+\subsection{Entropy-Triggered Reset}
+\label{sec:entropy}
+
+Let $\bar{H}_t$ be the mean entropy of batch $t$, measured with the current weights before the update. I keep an exponential moving average of it,
+\begin{equation}
+m_t = \beta\, m_{t-1} + (1-\beta)\, \bar{H}_t,
+\end{equation}
+and reset when
+\begin{equation}
+\bar{H}_t > \tau\, m_{t-1} \quad\text{and}\quad t - t_{\text{reset}} \geq w,
+\end{equation}
+where $\tau$ is how big the jump has to be, $w$ is a short warmup so it doesn't reset again right away, and $t_{\text{reset}}$ is when the last reset happened. I used $\beta=0.9$, $\tau=1.5$ and $w=5$. After a reset the moving average starts over.
+
+The idea is that while the model is adapting to one corruption its entropy goes down, and when a new, different corruption shows up the entropy jumps up because the adapted model isn't used to it. At that point the old adaptation might not help anymore, so it makes sense to start fresh from the source model. This uses no labels and no information about where the domain changes are. It also doesn't cost anything extra, since the entropy comes from the forward pass that TENT already does (there is one extra forward pass only on batches where a reset happens).
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Model.} WideResNet-28-10 trained on clean CIFAR-10, the ``Standard'' model from RobustBench~\cite{croce2021robustbench}. It gets about 95\% accuracy on clean CIFAR-10.
+
+\paragraph{Data.} CIFAR-10-C~\cite{hendrycks2019benchmarking} at severity 5 (the hardest level) with all 15 corruptions: Gaussian noise, shot noise, impulse noise, defocus blur, glass blur, motion blur, zoom blur, snow, frost, fog, brightness, contrast, elastic transform, pixelate and JPEG compression.
+
+\paragraph{Hardware.} Everything ran on my own computer with a GTX 1060 (6 GB). The official TENT setup uses batch size 200, but backpropagating through the WideResNet at batch 200 needed more memory than the card has, and Windows started spilling into system memory, which made it about 31 seconds per batch. At batch size 100 it fits and takes about 1.9 seconds per batch. Running the full 10,000 images per corruption for every experiment would have taken over 7 hours, so I used the first 2,000 images of each corruption (30,000 test images per pass). The whole set of experiments took about 1.5 hours.
+
+\paragraph{Experiment 1: Reproduction.} Each corruption is evaluated separately and the model is reset to the source weights before each one, like in the TENT paper. I compare the source model, BN adapt and TENT.
+
+\paragraph{Experiment 2: Continual stream.} The model sees all 15 corruptions back to back, in the order listed above, and the whole sequence is repeated 3 times (45 corruption segments, 900 batches). The model is never told when the corruption changes. I compare plain TENT, the periodic reset, my entropy-triggered reset, and BN adapt as a reference that doesn't train at all.
+
+\paragraph{Metric.} Classification error (\%) on each corruption, averaged over the 15 corruptions. For the entropy-triggered reset I also count how many resets happened within 3 batches after a real corruption change (precision) and how many of the 44 changes got a reset within 3 batches (recall).
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Reproducing TENT}
+
+\begin{table*}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l ccccccccccccccc c}
+\toprule
+Method & gauss & shot & impul & defoc & glass & motn & zoom & snow & frost & fog & brit & contr & elast & pixel & jpeg & mean \\
+\midrule
+Source & 71.8 & 63.9 & 72.5 & 48.4 & 53.2 & 35.4 & 42.1 & 23.6 & 39.3 & 25.2 & 9.6 & 47.2 & 26.0 & 58.5 & 29.4 & 43.1 \\
+BN adapt & 27.4 & 25.6 & 37.5 & 12.6 & 35.0 & 14.3 & 12.7 & 17.4 & 18.0 & 14.8 & 8.4 & 12.9 & 23.6 & 19.4 & 26.9 & 20.4 \\
+TENT & 26.8 & 25.1 & 36.6 & 12.4 & 34.1 & 14.2 & 11.9 & 17.1 & 17.6 & 14.9 & 8.1 & 12.9 & 23.1 & 19.0 & 26.1 & \textbf{20.0} \\
+\bottomrule
+\end{tabular}
+\caption{Error (\%) on CIFAR-10-C at severity 5, each corruption evaluated separately with a reset in between (Experiment 1).}
+\label{tab:standard}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/fig_standard.png}
+\caption{Error per corruption for the source model, BN adapt and TENT (Experiment 1).}
+\label{fig:standard}
+\end{figure*}
+
+\Cref{tab:standard} and \cref{fig:standard} show the results. The source model and BN adapt match the official numbers almost exactly (43.1\% vs 43.5\% and 20.4\% vs 20.4\%). TENT got 20.0\%, which beats BN adapt on 13 of the 15 corruptions but is not as good as the official 18.6\%. I think this is because with only 2,000 images per corruption at batch 100, TENT only gets 20 update steps on each corruption, compared to 50 in the official setup. Since TENT keeps improving the longer it adapts, fewer steps means less of a gain. The biggest improvements over the source model are on the noise corruptions, where the error goes from around 70\% down to under 30\%, and most of that comes from just fixing the BatchNorm statistics.
+
+\subsection{Continual Stream}
+
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccc}
+\toprule
+Method & R1 & R2 & R3 & Mean & Resets \\
+\midrule
+BN adapt & 20.4 & 20.4 & 20.4 & 20.4 & 0 \\
+TENT & 18.9 & 17.7 & 17.6 & \textbf{18.1} & 0 \\
++ periodic reset & 19.3 & 19.3 & 19.3 & 19.3 & 8 \\
++ entropy reset (mine) & 19.8 & 19.7 & 19.7 & 19.7 & 21 \\
+\bottomrule
+\end{tabular}
+\caption{Mean error (\%) over the 15 corruptions in each round (R1--R3) of the continual stream (Experiment 2).}
+\label{tab:continual}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_continual.png}
+\caption{Error over the whole continual stream (moving average of 25 batches). The dashed lines separate the 3 rounds.}
+\label{fig:continual}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{l ccccccccccccccc c}
+\toprule
+Method & gauss & shot & impul & defoc & glass & motn & zoom & snow & frost & fog & brit & contr & elast & pixel & jpeg & mean \\
+\midrule
+BN adapt & 27.4 & 25.6 & 37.5 & 12.6 & 35.0 & 14.3 & 12.7 & 17.4 & 18.0 & 14.8 & 8.4 & 12.9 & 23.6 & 19.4 & 26.9 & 20.4 \\
+TENT & 22.9 & 20.1 & 29.5 & 12.3 & 30.1 & 13.2 & 11.1 & 15.3 & 15.8 & 14.1 & 8.9 & 12.9 & 20.7 & 15.8 & 21.9 & \textbf{17.6} \\
++ periodic reset & 26.8 & 23.8 & 34.1 & 12.8 & 31.6 & 14.2 & 11.8 & 17.4 & 16.9 & 14.1 & 8.1 & 12.0 & 22.9 & 17.7 & 24.9 & 19.3 \\
++ entropy reset (mine) & 25.6 & 23.0 & 36.9 & 12.8 & 34.1 & 13.9 & 11.6 & 17.1 & 17.1 & 14.1 & 8.5 & 12.8 & 23.0 & 18.2 & 26.1 & 19.7 \\
+\bottomrule
+\end{tabular}
+\caption{Error (\%) per corruption in round 3 of the continual stream.}
+\label{tab:round3}
+\end{table*}
+
+This is the opposite of what I expected (\cref{tab:continual}). Plain TENT never drifted or collapsed, and it actually got better every round, going from 18.9\% in round 1 to 17.6\% in round 3. Both reset methods were worse than just never resetting, and my entropy-triggered reset was the worst of the three TENT versions at 19.7\%, although it still beat BN adapt. In \cref{fig:continual} the red line (plain TENT) is under the others for most of the stream, and the gap gets bigger in rounds 2 and 3, especially on the noise corruptions at the start of each round and on elastic, pixelate and JPEG at the end.
+
+The reset methods give pretty much the same numbers every round. That makes sense because they keep going back to the source weights, so they never get to build up anything from the earlier rounds.
+
+\Cref{tab:round3} breaks round 3 down by corruption. Plain TENT is the best or tied on 13 of the 15 corruptions. The only two where resetting helped were brightness and contrast, which are two of the easiest corruptions and come right after fog. There the periodic reset got 8.1\% and 12.0\% compared to 8.9\% and 12.9\% for plain TENT, so starting fresh helped a little when the old adaptation didn't fit the new, easier images.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_resets.png}
+\caption{Mean entropy in round 1 for the entropy-triggered reset. Dotted lines are the real corruption changes and green lines are where my method reset.}
+\label{fig:resets}
+\end{figure*}
+
+For the reset detector (\cref{fig:resets}), 15 of the 21 resets (71\%) happened within 3 batches after a real corruption change, so when it does reset, it is usually for the right reason. But it only caught 15 of the 44 changes (34\%). It made the same 7 resets in every round: at the start of impulse noise, glass blur, snow, elastic transform and JPEG, plus two around the switch from brightness to contrast (one 2 batches before it and one 4 batches after it).
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Why plain TENT didn't drift.} The whole point of resetting is to undo error that builds up over time. In my setting there just wasn't any to undo. TENT only updates the BatchNorm scale and shift, the learning rate was small ($5\times10^{-4}$), and the stream was 900 batches. RDumb~\cite{press2023rdumb} showed collapse on streams that are way longer than this. So in my experiments the adaptation TENT built up was helpful, not harmful.
+
+\paragraph{Why resetting hurt.} A lot of what TENT learns on one corruption also helps on the others. The clearest example is the three noise corruptions that come first. In round 3, plain TENT got 22.9\% on Gaussian noise compared to 26.8\% in round 1, because it came in already adapted from the previous round. My method reset right at the start of impulse noise, which threw away everything it had just learned from Gaussian and shot noise. It ended up with 37.0\% error on impulse noise in round 1, compared to 34.0\% for plain TENT and 37.5\% for BN adapt, so it was barely better than not training at all. The same thing happened on elastic, pixelate and JPEG. A big entropy jump means the data changed, but it doesn't mean the old adaptation is useless for the new data.
+
+\paragraph{Why the detector misses changes.} Entropy only jumps when the new corruption is harder than the last one. When the stream goes from a hard corruption to an easier one (for example impulse noise to defocus blur), the entropy goes down, and a rule that only looks for jumps up will never fire. You can see this in \cref{fig:resets}, where the entropy drops a lot at batch 60 and nothing happens. This is a basic limit of using a one-sided entropy threshold as a shift detector.
+
+\paragraph{What I learned.} The main takeaway for me is that whether resets help depends on whether the model is actually drifting. If it isn't, resetting just throws away useful work, and a smarter reset that fires more often at the right times can actually be worse than a dumb timer that fires less often. The periodic reset only reset 8 times, while mine reset 21 times. I also learned that a ``smart'' signal like entropy can be precise without being complete.
+
+\paragraph{Limitations.} Because of my GPU I only used 2,000 images per corruption, batch size 100, one model, one corruption order and 3 rounds. I also didn't tune the threshold $\tau$ or the period $T$, and I ran each experiment once. With a longer stream or a higher learning rate, where TENT actually collapses, the results could look different.
+
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+
+I reproduced TENT on CIFAR-10-C on a single consumer GPU and got results close to the official ones. I then proposed an entropy-triggered reset that lets the model decide by itself when to reset, and compared it to plain TENT and an RDumb-style fixed-timer reset on a continual stream. In this setting TENT didn't drift at all and kept improving, so resetting hurt, and my method hurt the most because it reset more often. The detector was usually right when it fired but missed most of the changes.
+
+There are a few things I would try next:
+\begin{itemize}
+\item \textbf{Longer streams or higher learning rates}, where TENT actually collapses, to see whether entropy-triggered resets help once there is drift to undo.
+\item \textbf{Partial resets} that blend the adapted parameters back toward the source instead of throwing them away completely, so useful adaptation can carry over between related corruptions.
+\item \textbf{A two-sided detector} that also reacts when the entropy suddenly drops, or a detector based on how much the BatchNorm statistics change, which might catch changes to easier corruptions too.
+\item \textbf{Using the signal to detect collapse instead of domain changes}, for example resetting when the entropy gets suspiciously low, since collapse usually shows up as the model being confidently wrong.
+\end{itemize}
+
+The code is submitted separately, with setup and run instructions in its \texttt{README.md}.
+
+{
+    \small
+    \bibliographystyle{ieeenat_fullname}
+    \bibliography{refs}
+}
+
+\end{document}

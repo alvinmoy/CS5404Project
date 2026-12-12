@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Datasets and outputs (too large for git)
+data/
+checkpoints/
+outputs/
+*.pth
+*.pt
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

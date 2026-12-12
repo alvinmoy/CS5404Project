@@ -1,0 +1,6 @@
+# Install PyTorch first, from the CUDA 12.6 index (keeps GTX 10-series / Pascal support):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+numpy
+pillow
+tqdm
+matplotlib
